@@ -236,6 +236,8 @@ class BUDDY(torch.nn.Module):
         self.feature_dropout = args.feature_dropout
         self.node_embedding = node_embedding
         self.propagate_embeddings = args.propagate_embeddings
+        # Optional DUNE node-embedding branch. Kept opt-in to preserve vanilla BUDDY.
+        self.use_dune_embedding = bool(getattr(args, 'use_dune_embedding', False))
         # using both unormalised and degree normalised counts as features, hence * 2
         self.append_normalised = args.add_normed_features
         ra_counter = 1 if args.use_RA else 0
@@ -256,6 +258,10 @@ class BUDDY(torch.nn.Module):
             self.bn_feats = torch.nn.BatchNorm1d(args.hidden_channels)
         if self.node_embedding is not None:
             self.bn_embs = torch.nn.BatchNorm1d(args.hidden_channels)
+        if self.use_dune_embedding:
+            self.bn_dune = torch.nn.BatchNorm1d(args.hidden_channels)
+            self.lin_dune = Linear(args.hidden_channels, args.hidden_channels)
+            self.lin_dune_out = Linear(args.hidden_channels, args.hidden_channels)
         self.bn_labels = torch.nn.BatchNorm1d(self.dim)
         self.bn_RA = torch.nn.BatchNorm1d(1)
 
@@ -269,6 +275,8 @@ class BUDDY(torch.nn.Module):
                                   args.hidden_channels)
             self.lin_emb_out = Linear(args.hidden_channels, args.hidden_channels)
             hidden_channels += self.node_embedding.embedding_dim
+        if self.use_dune_embedding:
+            hidden_channels += args.hidden_channels
 
         self.lin = Linear(hidden_channels + ra_counter, 1)
 
@@ -325,7 +333,7 @@ class BUDDY(torch.nn.Module):
 
         return x
 
-    def forward(self, sf, node_features, src_degree=None, dst_degree=None, RA=None, emb=None):
+    def forward(self, sf, node_features=None, src_degree=None, dst_degree=None, RA=None, emb=None, dune_emb=None):
         """
         forward pass for one batch of edges
         @param sf: subgraph features [batch_size, num_hops*(num_hops+2)]
@@ -343,11 +351,25 @@ class BUDDY(torch.nn.Module):
         x = F.relu(x)
         x = F.dropout(x, p=self.label_dropout, training=self.training)
         if self.use_feature:
+            if node_features is None:
+                raise ValueError('node_features is required when args.use_feature=True')
             node_features = self.feature_forward(node_features)
             x = torch.cat([x, node_features.to(torch.float)], 1)
         if self.node_embedding is not None:
             node_embedding = self.embedding_forward(emb)
             x = torch.cat([x, node_embedding.to(torch.float)], 1)
+        if self.use_dune_embedding:
+            if dune_emb is None:
+                raise ValueError('dune_emb is required when args.use_dune_embedding=True')
+            if dune_emb.dim() != 3 or dune_emb.size(1) != 2:
+                raise ValueError('dune_emb must have shape [batch_size, 2, hidden_channels]')
+            dune_features = self.lin_dune(dune_emb)
+            dune_features = dune_features[:, 0, :] * dune_features[:, 1, :]
+            dune_features = self.lin_dune_out(dune_features)
+            dune_features = self.bn_dune(dune_features)
+            dune_features = F.relu(dune_features)
+            dune_features = F.dropout(dune_features, p=self.feature_dropout, training=self.training)
+            x = torch.cat([x, dune_features.to(torch.float)], dim=1)
         if self.use_RA:
             RA = RA.unsqueeze(-1)
             RA = self.bn_RA(RA)
