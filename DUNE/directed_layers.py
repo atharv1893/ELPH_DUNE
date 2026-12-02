@@ -138,7 +138,7 @@ class ComplexDropout(torch.nn.Module):
             return F.dropout(x, p=self.dropout, training=self.training)
 
 class DirectedUnitaryGCNConvLayer(nn.Module):
-    def __init__(self, dim_in, dim_out, dropout, residual, global_bias = False, **kwargs):
+    def __init__(self, dim_in, dim_out, dropout, residual, global_bias=False, T=8, **kwargs):
         super().__init__()
         self.dim_in = dim_in
         self.dim_out = dim_out
@@ -166,7 +166,7 @@ class DirectedUnitaryGCNConvLayer(nn.Module):
             register.act_dict["c_gelu"](),
             ComplexDropout(self.dropout),
         )
-        self.model = TaylorGCNConv(base_conv(dim_in, dim_out, **kwargs))
+        self.model = TaylorGCNConv(base_conv(dim_in, dim_out, **kwargs), T=T)
 
     def forward(self, x, edge_index):
         x_in = x

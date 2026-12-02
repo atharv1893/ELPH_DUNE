@@ -12,12 +12,8 @@ from torch_geometric.nn import GCNConv
 from torch_geometric.nn.conv.gcn_conv import gcn_norm
 from torch_geometric.utils import add_self_loops
 
-try:
-    from .gnn import SIGN, SIGNEmbedding
-    from .hashing import ElphHashes
-except ImportError:
-    from gnn import SIGN, SIGNEmbedding
-    from hashing import ElphHashes
+from .gnn import SIGN, SIGNEmbedding
+from .hashing import ElphHashes
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.WARN)
@@ -260,7 +256,9 @@ class BUDDY(torch.nn.Module):
             self.bn_embs = torch.nn.BatchNorm1d(args.hidden_channels)
         if self.use_dune_embedding:
             self.bn_dune = torch.nn.BatchNorm1d(args.hidden_channels)
-            self.lin_dune = Linear(args.hidden_channels, args.hidden_channels)
+            # Ordered source/destination representation plus interaction. Unlike a
+            # Hadamard product alone, this preserves edge direction.
+            self.lin_dune = Linear(3 * args.hidden_channels, args.hidden_channels)
             self.lin_dune_out = Linear(args.hidden_channels, args.hidden_channels)
         self.bn_labels = torch.nn.BatchNorm1d(self.dim)
         self.bn_RA = torch.nn.BatchNorm1d(1)
@@ -363,8 +361,12 @@ class BUDDY(torch.nn.Module):
                 raise ValueError('dune_emb is required when args.use_dune_embedding=True')
             if dune_emb.dim() != 3 or dune_emb.size(1) != 2:
                 raise ValueError('dune_emb must have shape [batch_size, 2, hidden_channels]')
-            dune_features = self.lin_dune(dune_emb)
-            dune_features = dune_features[:, 0, :] * dune_features[:, 1, :]
+            src_dune = dune_emb[:, 0, :]
+            dst_dune = dune_emb[:, 1, :]
+            ordered_pair = torch.cat(
+                [src_dune, dst_dune, src_dune * dst_dune], dim=-1
+            )
+            dune_features = self.lin_dune(ordered_pair)
             dune_features = self.lin_dune_out(dune_features)
             dune_features = self.bn_dune(dune_features)
             dune_features = F.relu(dune_features)
