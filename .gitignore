@@ -1,3 +1,10 @@
 /home/atharv/ELPH_DUNE/test/__pycache__
 /home/atharv/ELPH_DUNE/test/.pytest_cachegit pull origin master --allow-unrelated-histories --no-edit
-git push origin master__pycache__/
+.gitignore
+BUDDY/__pycache__
+DUNE/__pycache__
+train_150.py
+train_250.py
+train_500_seed2.py
+train_seed1_500ep.log
+train_seed2_500ep.log
