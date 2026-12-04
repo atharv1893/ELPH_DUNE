@@ -114,6 +114,10 @@ def calculate_metrics(predictions, targets):
     # links and values at or below zero are negative links.
     binary_predictions = predictions > 0
     binary_targets = targets > 0
+    accuracy = (
+        float(np.mean(binary_predictions == binary_targets))
+        if binary_predictions.size > 0 else 0.0
+    )
 
     def f1_for_binary(binary_true, binary_pred):
         tp = int(np.sum(binary_true & binary_pred))
@@ -155,6 +159,7 @@ def calculate_metrics(predictions, targets):
         "MAE_normalized": mae / OUTPUT_SCALE,
         "PCC": pcc,
         "R2": r2,
+        "Accuracy": accuracy,
         "Macro_F1": macro_f1,
         "Micro_F1": micro_f1,
         "Binary_F1": binary_f1,
@@ -471,6 +476,7 @@ def main(args):
             f"Train MSE: {train_loss.item():.6f} | "
             f"Val RMSE: {val_rmse:.6f} | "
             f"Val MAE: {val_metrics['MAE']:.6f} | "
+            f"Val Accuracy: {val_metrics['Accuracy']:.6f} | "
             f"Val PCC: {val_metrics['PCC']}"
         )
 
