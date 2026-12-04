@@ -1,817 +1,744 @@
+#!/usr/bin/env python3
+"""
+Automatic DUNE + BUDDY baseline and one-factor-at-a-time (OAT) ablation runner.
+
+Run from the ELPH_DUNE project root:
+    python -u train.py
+
+This runs:
+  1. The default baseline.
+  2. Every candidate value in PARAMETER_SWEEP, changing one parameter at a time.
+  3. Validation-based checkpoint selection for each run.
+  4. Test evaluation only after the best validation checkpoint is restored.
+  5. Per-run configs, checkpoints, logs, metrics, aggregate CSVs and plots.
+
+To run only the baseline:
+    python -u train.py --mode baseline
+
+To run fewer epochs for a smoke test:
+    python -u train.py --epochs 2 --mode baseline
+
+To use several seeds (multiplies the total number of trainings):
+    python -u train.py --seeds 1 2 3
+
+The baseline is intentionally frozen for all OAT comparisons. This script does
+not silently update the baseline after each parameter sweep.
+"""
 
 import argparse
+import copy
+import csv
+import itertools
 import json
+import logging
+import math
 import random
+import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+from BUDDY.elph_dune import DUNEBUDDY
 from data.bitcoin_alpha import (
     load_bitcoin_alpha_csv,
     build_buddy_structural_features,
 )
-from BUDDY.elph_dune import DUNEBUDDY
 
 
-# ============================================================
-# 1. Default configuration
-# ============================================================
+# ---------------------------------------------------------------------------
+# Authoritative baseline configuration
+# ---------------------------------------------------------------------------
 
-SEED = 1
-CSV_PATH = "db/soc-sign-bitcoinalpha.csv"
-BASE_OUTPUT_DIR = Path("results/experiments")
+BASELINE = {
+    "epochs": 500,
+    "learning_rate": 0.0005,
+    "weight_decay": 1e-5,
+    "hidden_channels": 128,
+    "dune_layers": 2,
+    "taylor_terms": 2,
+    "dune_dropout": 0.0,
+    "max_hash_hops": 2,
+    "minhash_num_perm": 128,
+    "hll_p": 8,
+    "feature_dropout": 0.5,
+    "label_dropout": 0.5,
+    "output_scale": 10.0,
+    "use_feature": True,
+    "add_normed_features": False,
+    "use_zero_one": True,
+    "floor_sf": True,
+}
 
-EPOCHS = 500
-LEARNING_RATE = 0.0005
-WEIGHT_DECAY = 1e-5
+# Candidate values for each parameter. The baseline value is included in the
+# comparison table via the baseline run and is not redundantly retrained for
+# each parameter. Every candidate run changes exactly one parameter.
+PARAMETER_SWEEP = {
+    "learning_rate": [0.0001, 0.0003, 0.001, 0.002],
+    "weight_decay": [0.0, 1e-6, 1e-4, 1e-3],
+    "hidden_channels": [32, 64, 256],
+    "dune_layers": [1, 3],
+    "taylor_terms": [1, 4, 8],
+    "dune_dropout": [0.1, 0.2, 0.3],
+    "max_hash_hops": [1, 3],
+    "minhash_num_perm": [64, 256],
+    "hll_p": [6, 10, 12],
+    "feature_dropout": [0.0, 0.2, 0.7],
+    "label_dropout": [0.0, 0.2, 0.7],
+    "output_scale": [5.0, 15.0],
+    "use_feature": [False],
+    "add_normed_features": [True],
+    "use_zero_one": [False],
+    "floor_sf": [False],
+}
 
-HIDDEN_CHANNELS = 128
-DUNE_LAYERS = 2
-TAYLOR_TERMS = 2
-DUNE_DROPOUT = 0.0
-
-MAX_HASH_HOPS = 2
-MINHASH_NUM_PERM = 128
-HLL_P = 8
-
-FEATURE_DROPOUT = 0.5
-LABEL_DROPOUT = 0.5
-
-OUTPUT_SCALE = 10.0
-
-
-# ============================================================
-# 2. Command-line arguments
-# ============================================================
+METRIC_NAMES = [
+    "RMSE", "RMSE_normalized", "MAE", "MAE_normalized", "MSE",
+    "PCC", "R2", "Macro_F1", "Micro_F1", "Binary_F1", "Accuracy",
+    "Precision", "Recall", "AUROC",
+]
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(
-        description="DUNE + BUDDY Bitcoin Alpha training"
+    p = argparse.ArgumentParser(
+        description="Automatically run DUNE+BUDDY baseline and OAT ablations."
     )
-
-    # Experiment settings
-    parser.add_argument("--seed", type=int, default=SEED)
-    parser.add_argument("--epochs", type=int, default=EPOCHS)
-
-    # Optimization
-    parser.add_argument(
-        "--lr", "--learning-rate",
-        dest="learning_rate",
-        type=float,
-        default=LEARNING_RATE,
-    )
-    parser.add_argument(
-        "--weight-decay",
-        type=float,
-        default=WEIGHT_DECAY,
-    )
-
-    # DUNE architecture
-    parser.add_argument(
-        "--hidden", "--hidden-channels",
-        dest="hidden_channels",
-        type=int,
-        default=HIDDEN_CHANNELS,
-    )
-    parser.add_argument(
-        "--dune-layers",
-        type=int,
-        default=DUNE_LAYERS,
-    )
-    parser.add_argument(
-        "--taylor-terms",
-        type=int,
-        default=TAYLOR_TERMS,
-    )
-    parser.add_argument(
-        "--dune-dropout",
-        type=float,
-        default=DUNE_DROPOUT,
-    )
-
-    # BUDDY structural features
-    parser.add_argument(
-        "--max-hash-hops",
-        type=int,
-        default=MAX_HASH_HOPS,
-    )
-    parser.add_argument(
-        "--minhash-num-perm",
-        type=int,
-        default=MINHASH_NUM_PERM,
-    )
-    parser.add_argument(
-        "--hll-p",
-        type=int,
-        default=HLL_P,
-    )
-
-    # Regularization
-    parser.add_argument(
-        "--feature-dropout",
-        type=float,
-        default=FEATURE_DROPOUT,
-    )
-    parser.add_argument(
-        "--label-dropout",
-        type=float,
-        default=LABEL_DROPOUT,
-    )
-
-    # Prediction
-    parser.add_argument(
-        "--output-scale",
-        type=float,
-        default=OUTPUT_SCALE,
-    )
-
-    # Output
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default=None,
-        help="Optional custom output directory",
-    )
-
-    return parser.parse_args()
+    p.add_argument("--mode", choices=["all", "baseline"], default="all",
+                   help="'all' runs baseline plus every OAT candidate (default).")
+    p.add_argument("--csv-path", default="db/soc-sign-bitcoinalpha.csv")
+    p.add_argument("--output-dir", default="experiments")
+    p.add_argument("--experiment-name", default="dune_buddy_oat")
+    p.add_argument("--epochs", type=int, default=BASELINE["epochs"])
+    p.add_argument("--seeds", type=int, nargs="+", default=[1])
+    p.add_argument("--patience", type=int, default=0,
+                   help="0 disables early stopping; otherwise validation-RMSE patience.")
+    p.add_argument("--device", default="auto")
+    p.add_argument("--hash-batch-size", type=int, default=100000)
+    p.add_argument("--train-ratio", type=float, default=0.80)
+    p.add_argument("--val-ratio", type=float, default=0.10)
+    p.add_argument("--test-ratio", type=float, default=0.10)
+    p.add_argument("--train-context-ratio", type=float, default=0.80)
+    p.add_argument("--max-runs", type=int, default=0,
+                   help="Optional cap for debugging; 0 means no cap.")
+    return p.parse_args()
 
 
-
-# ============================================================
-# 3. Reproducibility
-# ============================================================
-
-def set_seed(seed):
+def seed_everything(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
 
-# ============================================================
-# 4. Metrics
-# ============================================================
+def get_device(requested):
+    if requested == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(requested)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA requested but torch.cuda.is_available() is False.")
+    return dev
 
-def calculate_metrics(predictions, targets):
-    predictions = np.asarray(
-        predictions, dtype=np.float64
-    ).reshape(-1)
 
-    targets = np.asarray(
-        targets, dtype=np.float64
-    ).reshape(-1)
+def write_json(path, obj):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2, allow_nan=False, default=str)
 
-    if predictions.shape != targets.shape:
-        raise ValueError(
-            f"Prediction/target mismatch: "
-            f"{predictions.shape} vs {targets.shape}"
-        )
 
-    if not np.isfinite(predictions).all():
-        raise ValueError("Predictions contain NaN or Inf")
+def safe_name(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).replace(".", "p").replace("-", "m")
 
-    if not np.isfinite(targets).all():
-        raise ValueError("Targets contain NaN or Inf")
 
-    errors = predictions - targets
+def validate_config(cfg):
+    if cfg["epochs"] < 1:
+        raise ValueError("epochs must be >= 1")
+    if cfg["learning_rate"] <= 0:
+        raise ValueError("learning_rate must be > 0")
+    if cfg["weight_decay"] < 0:
+        raise ValueError("weight_decay must be >= 0")
+    if cfg["hidden_channels"] < 1 or cfg["dune_layers"] < 1:
+        raise ValueError("hidden_channels and dune_layers must be >= 1")
+    if cfg["taylor_terms"] < 1:
+        raise ValueError("taylor_terms must be >= 1")
+    if cfg["max_hash_hops"] not in (1, 2, 3):
+        raise ValueError("max_hash_hops must be one of 1, 2, 3")
+    if cfg["minhash_num_perm"] < 1:
+        raise ValueError("minhash_num_perm must be >= 1")
+    if not 4 <= cfg["hll_p"] <= 16:
+        raise ValueError("hll_p must be between 4 and 16")
+    for key in ("dune_dropout", "feature_dropout", "label_dropout"):
+        if not 0 <= cfg[key] < 1:
+            raise ValueError(f"{key} must be in [0, 1)")
+    if cfg["output_scale"] <= 0:
+        raise ValueError("output_scale must be > 0")
 
-    rmse = float(np.sqrt(np.mean(errors ** 2)))
-    mae = float(np.mean(np.abs(errors)))
 
-    if np.std(predictions) > 0 and np.std(targets) > 0:
-        pcc = float(np.corrcoef(predictions, targets)[0, 1])
+def model_arguments(cfg):
+    # These names match the attributes read by BUDDY.__init__ in this project.
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        use_feature=cfg["use_feature"],
+        label_dropout=cfg["label_dropout"],
+        feature_dropout=cfg["feature_dropout"],
+        propagate_embeddings=False,
+        use_dune_embedding=True,
+        add_normed_features=cfg["add_normed_features"],
+        use_RA=False,
+        sign_k=0,
+        sign_dropout=0.0,
+        hidden_channels=cfg["hidden_channels"],
+        max_hash_hops=cfg["max_hash_hops"],
+    )
+
+
+def calculate_metrics(y_true, y_pred, output_scale):
+    from sklearn.metrics import (
+        accuracy_score, f1_score, mean_absolute_error, mean_squared_error,
+        precision_score, recall_score, r2_score, roc_auc_score,
+    )
+
+    y = np.asarray(y_true, dtype=np.float64).reshape(-1)
+    pred = np.asarray(y_pred, dtype=np.float64).reshape(-1)
+    if y.size == 0 or y.size != pred.size:
+        raise ValueError("Metric arrays must be non-empty and equally sized.")
+
+    # Predictions are already bounded by output_scale*tanh(raw score).
+    true_binary = (y > 0).astype(np.int64)
+    pred_binary = (pred > 0).astype(np.int64)
+    rmse = float(np.sqrt(mean_squared_error(y, pred)))
+
+    if np.std(y) == 0 or np.std(pred) == 0:
+        pcc = 0.0
     else:
-        pcc = None
+        pcc = float(np.corrcoef(y, pred)[0, 1])
 
-    ss_res = float(np.sum(errors ** 2))
-    ss_tot = float(
-        np.sum((targets - np.mean(targets)) ** 2)
-    )
-
-    r2 = (
-        float(1.0 - ss_res / ss_tot)
-        if ss_tot > 0 else None
-    )
-
-    # Positive rating = positive relationship.
-    # Zero or negative rating = negative relationship.
-    binary_predictions = predictions > 0
-    binary_targets = targets > 0
-    accuracy = (
-        float(np.mean(binary_predictions == binary_targets))
-        if binary_predictions.size > 0 else 0.0
-    )
-
-    def f1_for_binary(binary_true, binary_pred):
-        tp = int(np.sum(binary_true & binary_pred))
-        fp = int(np.sum(~binary_true & binary_pred))
-        fn = int(np.sum(binary_true & ~binary_pred))
-
-        denominator = 2 * tp + fp + fn
-
-        return (
-            float(2 * tp / denominator)
-            if denominator > 0 else 0.0
-        )
-
-    binary_f1 = f1_for_binary(
-        binary_targets,
-        binary_predictions,
-    )
-
-    macro_f1 = float(np.mean([
-        f1_for_binary(
-            binary_targets == label,
-            binary_predictions == label,
-        )
-        for label in (False, True)
-    ]))
-
-    total_tp = 0
-    total_fp = 0
-    total_fn = 0
-
-    for label in (False, True):
-        true_label = binary_targets == label
-        pred_label = binary_predictions == label
-
-        total_tp += int(np.sum(true_label & pred_label))
-        total_fp += int(np.sum(~true_label & pred_label))
-        total_fn += int(np.sum(true_label & ~pred_label))
-
-    micro_denominator = (
-        2 * total_tp + total_fp + total_fn
-    )
-
-    micro_f1 = (
-        float(2 * total_tp / micro_denominator)
-        if micro_denominator > 0 else 0.0
-    )
+    try:
+        auc = float(roc_auc_score(true_binary, pred))
+    except ValueError:
+        auc = None
 
     return {
         "RMSE": rmse,
-        "RMSE_normalized": rmse / OUTPUT_SCALE,
-        "MAE": mae,
-        "MAE_normalized": mae / OUTPUT_SCALE,
+        "RMSE_normalized": rmse / output_scale,
+        "MAE": float(mean_absolute_error(y, pred)),
+        "MAE_normalized": float(mean_absolute_error(y, pred)) / output_scale,
+        "MSE": float(mean_squared_error(y, pred)),
         "PCC": pcc,
-        "R2": r2,
-        "Accuracy": accuracy,
-        "Macro_F1": macro_f1,
-        "Micro_F1": micro_f1,
-        "Binary_F1": binary_f1,
+        "R2": float(r2_score(y, pred)),
+        "Macro_F1": float(f1_score(true_binary, pred_binary, average="macro",
+                                   zero_division=0)),
+        "Micro_F1": float(f1_score(true_binary, pred_binary, average="micro",
+                                   zero_division=0)),
+        "Binary_F1": float(f1_score(true_binary, pred_binary, average="binary",
+                                    zero_division=0)),
+        "Accuracy": float(accuracy_score(true_binary, pred_binary)),
+        "Precision": float(precision_score(true_binary, pred_binary,
+                                            zero_division=0)),
+        "Recall": float(recall_score(true_binary, pred_binary,
+                                     zero_division=0)),
+        "AUROC": auc,
+        "out_of_range_count": int(np.count_nonzero(
+            (pred < -output_scale) | (pred > output_scale)
+        )),
+        "num_examples": int(y.size),
+        "binary_definition": "positive if rating > 0; otherwise negative",
     }
 
 
-# ============================================================
-# 5. Evaluation
-# ============================================================
+def get_degrees(context_edge_index, num_nodes, device):
+    src, dst = context_edge_index
+    out_deg = torch.bincount(src, minlength=num_nodes).float()
+    in_deg = torch.bincount(dst, minlength=num_nodes).float()
+    return (in_deg + out_deg).to(device)
 
-@torch.no_grad()
-def evaluate(
-    model,
-    x,
-    context_edges,
-    candidate_edges,
-    sf,
-    targets,
-):
-    model.eval()
 
-    raw_predictions = model(
+def forward_model(model, x, context_edges, query_edges, sf, degrees, cfg):
+    src_deg = degrees[query_edges[0]]
+    dst_deg = degrees[query_edges[1]]
+    return model(
         x=x,
         edge_index=context_edges,
-        edge_label_index=candidate_edges,
+        edge_label_index=query_edges,
         sf=sf,
-    ).reshape(-1)
-
-    predictions = OUTPUT_SCALE * torch.tanh(
-        raw_predictions
-    )
-
-    metrics = calculate_metrics(
-        predictions.detach().cpu().numpy(),
-        targets.detach().cpu().numpy(),
-    )
-
-    return metrics
+        src_degree=src_deg if cfg["add_normed_features"] else None,
+        dst_degree=dst_deg if cfg["add_normed_features"] else None,
+    ).view(-1)
 
 
-# ============================================================
-# 6. Main training procedure
-# ============================================================
+@torch.no_grad()
+def evaluate(model, x, context_edges, query_edges, sf, y, degrees, cfg):
+    model.eval()
+    raw = forward_model(model, x, context_edges, query_edges, sf, degrees, cfg)
+    prediction = cfg["output_scale"] * torch.tanh(raw)
+    metrics = calculate_metrics(y.detach().cpu().numpy(),
+                                prediction.detach().cpu().numpy(),
+                                cfg["output_scale"])
+    return metrics, prediction.detach().cpu()
 
-def main():
-    global SEED, EPOCHS, LEARNING_RATE, BASE_OUTPUT_DIR
 
-    cli_args = parse_args()
+def run_single(args, cfg, seed, run_dir, logger):
+    validate_config(cfg)
+    seed_everything(seed)
+    device = get_device(args.device)
+    run_dir.mkdir(parents=True, exist_ok=False)
 
-    # Apply command-line configuration.
-    SEED = cli_args.seed
-    EPOCHS = cli_args.epochs
-    LEARNING_RATE = cli_args.learning_rate
+    cfg_saved = copy.deepcopy(cfg)
+    cfg_saved.update({
+        "seed": seed,
+        "csv_path": str(Path(args.csv_path).resolve()),
+        "train_ratio": args.train_ratio,
+        "val_ratio": args.val_ratio,
+        "test_ratio": args.test_ratio,
+        "train_context_ratio": args.train_context_ratio,
+        "checkpoint_selection": "minimum validation RMSE",
+        "output_transform": "output_scale * tanh(raw_score)",
+    })
+    write_json(run_dir / "config.json", cfg_saved)
 
-    if EPOCHS <= 0:
-        raise ValueError("--epochs must be greater than zero")
-
-    if LEARNING_RATE <= 0:
-        raise ValueError("--lr must be greater than zero")
-
-    # Give each configuration its own output directory.
-    if cli_args.output_dir:
-        OUTPUT_DIR = Path(cli_args.output_dir)
-    else:
-        experiment_name = (
-            f"seed{SEED}"
-            f"_ep{EPOCHS}"
-            f"_lr{LEARNING_RATE:g}"
-            f"_wd{WEIGHT_DECAY:g}"
-            f"_hidden{HIDDEN_CHANNELS}"
-        )
-
-    OUTPUT_DIR = BASE_OUTPUT_DIR / experiment_name
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    set_seed(SEED)
-
-    device = torch.device(
-        "cuda" if torch.cuda.is_available() else "cpu"
-    )
-
-    print("=" * 65)
-    print("DUNE + BUDDY | BITCOIN ALPHA")
-    print("=" * 65)
-
-    print("Device:", device)
-
-    if device.type == "cuda":
-        print("GPU:", torch.cuda.get_device_name(0))
-
-    print("\n--- EXPERIMENT CONFIGURATION ---")
-    print("Seed:", SEED)
-    print("Epochs:", EPOCHS)
-    print("Learning rate:", LEARNING_RATE)
-    print("Hidden channels:", HIDDEN_CHANNELS)
-    print("DUNE layers:", DUNE_LAYERS)
-    print("Taylor terms:", TAYLOR_TERMS)
-    print("Feature dropout:", FEATURE_DROPOUT)
-    print("Label dropout:", LABEL_DROPOUT)
-    print("Max hash hops:", MAX_HASH_HOPS)
-    print("MinHash permutations:", MINHASH_NUM_PERM)
-    print("HLL precision:", HLL_P)
-    print("Output directory:", OUTPUT_DIR)
-
-    # --------------------------------------------------------
-    # Load audited split
-    # --------------------------------------------------------
-
-    print("\nLoading Bitcoin Alpha dataset...")
+    logger.info("RUN START | %s | seed=%d | device=%s", run_dir, seed, device)
+    start_all = time.time()
 
     split = load_bitcoin_alpha_csv(
-        CSV_PATH,
-        seed=SEED,
-        train_ratio=0.8,
-        val_ratio=0.1,
-        test_ratio=0.1,
-        train_context_ratio=0.8,
+        csv_path=args.csv_path,
+        seed=seed,
+        train_ratio=args.train_ratio,
+        val_ratio=args.val_ratio,
+        test_ratio=args.test_ratio,
+        train_context_ratio=args.train_context_ratio,
+    )
+    logger.info(
+        "Graph: nodes=%d edges=%d context=%d train_targets=%d val=%d test=%d",
+        split.num_nodes, split.num_edges, split.train_edge_index.size(1),
+        split.train_edge_label_index.size(1),
+        split.val_edge_label_index.size(1), split.test_edge_label_index.size(1),
     )
 
-    print("Building BUDDY structural features...")
-
-    structural_features = build_buddy_structural_features(
+    feature_start = time.time()
+    sf = build_buddy_structural_features(
         split,
-        max_hash_hops=MAX_HASH_HOPS,
-        minhash_num_perm=MINHASH_NUM_PERM,
-        hll_p=HLL_P,
+        max_hash_hops=cfg["max_hash_hops"],
+        minhash_num_perm=cfg["minhash_num_perm"],
+        hll_p=cfg["hll_p"],
+        use_zero_one=cfg["use_zero_one"],
+        floor_sf=cfg["floor_sf"],
+        batch_size=args.hash_batch_size,
     )
 
-    # --------------------------------------------------------
-    # Move tensors to device
-    # --------------------------------------------------------
-
-    x = split.x.to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    # Context graph only.
-    context_edges = split.train_edge_index.to(
-        device=device,
-        dtype=torch.long,
-    )
-
-    train_edges = split.train_edge_label_index.to(
-        device=device,
-        dtype=torch.long,
-    )
-
-    val_edges = split.val_edge_label_index.to(
-        device=device,
-        dtype=torch.long,
-    )
-
-    test_edges = split.test_edge_label_index.to(
-        device=device,
-        dtype=torch.long,
-    )
-
-    train_y = split.train_y.to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    val_y = split.val_y.to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    test_y = split.test_y.to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    train_sf = structural_features["train"].to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    val_sf = structural_features["val"].to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    test_sf = structural_features["test"].to(
-        device=device,
-        dtype=torch.float32,
-    )
-
-    # --------------------------------------------------------
-    # Basic data validation
-    # --------------------------------------------------------
-
-    assert x.ndim == 2 and x.size(0) > 0
-    assert context_edges.shape[0] == 2
-    assert train_edges.shape[0] == 2
-    assert val_edges.shape[0] == 2
-    assert test_edges.shape[0] == 2
-
-    assert train_sf.shape == (train_y.numel(), 8)
-    assert val_sf.shape == (val_y.numel(), 8)
-    assert test_sf.shape == (test_y.numel(), 8)
-
-    assert train_edges.size(1) == train_y.numel()
-    assert val_edges.size(1) == val_y.numel()
-    assert test_edges.size(1) == test_y.numel()
-
-    for name, tensor in {
-        "x": x,
-        "train_y": train_y,
-        "val_y": val_y,
-        "test_y": test_y,
-        "train_sf": train_sf,
-        "val_sf": val_sf,
-        "test_sf": test_sf,
-    }.items():
-        assert torch.isfinite(tensor).all(), (
-            f"{name} contains NaN or Inf"
-        )
-
-    print("\n--- DATA SUMMARY ---")
-    print("Nodes:", x.size(0))
-    print("Node feature dimension:", x.size(1))
-    print("Context edges:", context_edges.size(1))
-    print("Training targets:", train_edges.size(1))
-    print("Validation targets:", val_edges.size(1))
-    print("Test targets:", test_edges.size(1))
-    print("Structural feature dimension:", train_sf.size(1))
-
-    # --------------------------------------------------------
-    # Model configuration
-    # --------------------------------------------------------
-
-    args = SimpleNamespace(
-        use_feature=True,
-        feature_dropout=FEATURE_DROPOUT,
-        label_dropout=LABEL_DROPOUT,
-
-        max_hash_hops=MAX_HASH_HOPS,
-        minhash_num_perm=MINHASH_NUM_PERM,
-        hll_p=HLL_P,
-
-        hidden_channels=HIDDEN_CHANNELS,
-        feature_prop=None,
-
-        propagate_embeddings=False,
-        sign_k=0,
-        sign_dropout=0.0,
-
-        add_normed_features=False,
-        use_RA=False,
-
-        use_dune_embedding=True,
-    )
+    x = split.x.to(device)
+    context_edges = split.train_edge_index.to(device)
+    train_edges = split.train_edge_label_index.to(device)
+    val_edges = split.val_edge_label_index.to(device)
+    test_edges = split.test_edge_label_index.to(device)
+    sf_train = sf["train"].to(device)
+    sf_val = sf["val"].to(device)
+    sf_test = sf["test"].to(device)
+    y_train = split.train_y.to(device)
+    y_val = split.val_y.to(device)
+    y_test = split.test_y.to(device)
+    degrees = get_degrees(split.train_edge_index, split.num_nodes, device)
+    logger.info("BUDDY structural feature preparation: %.2fs",
+                time.time() - feature_start)
 
     model = DUNEBUDDY(
-        args=args,
+        args=model_arguments(cfg),
         num_node_features=x.size(1),
-        num_dune_layers=DUNE_LAYERS,
-        dune_dropout=DUNE_DROPOUT,
-        taylor_terms=TAYLOR_TERMS,
+        num_dune_layers=cfg["dune_layers"],
+        dune_dropout=cfg["dune_dropout"],
+        taylor_terms=cfg["taylor_terms"],
+        buddy_num_features=x.size(1),
     ).to(device)
 
     optimizer = torch.optim.Adam(
         model.parameters(),
-        lr=LEARNING_RATE,
-        weight_decay=WEIGHT_DECAY,
+        lr=cfg["learning_rate"],
+        weight_decay=cfg["weight_decay"],
     )
-
-    # --------------------------------------------------------
-    # Save experiment configuration
-    # --------------------------------------------------------
-
-    config = {
-        "model": "DUNE+BUDDY",
-        "dataset": "Bitcoin Alpha",
-        "seed": SEED,
-        "split_protocol": "unordered-pair-disjoint",
-        "train_ratio": 0.8,
-        "val_ratio": 0.1,
-        "test_ratio": 0.1,
-        "train_context_ratio": 0.8,
-        "epochs": EPOCHS,
-        "learning_rate": LEARNING_RATE,
-        "weight_decay": WEIGHT_DECAY,
-        "hidden_channels": HIDDEN_CHANNELS,
-        "dune_layers": DUNE_LAYERS,
-        "taylor_terms": TAYLOR_TERMS,
-        "dune_dropout": DUNE_DROPOUT,
-        "max_hash_hops": MAX_HASH_HOPS,
-        "minhash_num_perm": MINHASH_NUM_PERM,
-        "hll_p": HLL_P,
-        "feature_dropout": FEATURE_DROPOUT,
-        "label_dropout": LABEL_DROPOUT,
-        "use_feature": args.use_feature,
-        "feature_prop": args.feature_prop,
-        "propagate_embeddings": args.propagate_embeddings,
-        "sign_k": args.sign_k,
-        "sign_dropout": args.sign_dropout,
-        "add_normed_features": args.add_normed_features,
-        "use_RA": args.use_RA,
-        "use_dune_embedding": args.use_dune_embedding,
-        "output_activation": "10*tanh(raw_score)",
-        "optimizer": "Adam",
-        "loss": "MSE",
-        "device": str(device),
-        "num_nodes": int(x.size(0)),
-        "context_edges": int(context_edges.size(1)),
-        "train_targets": int(train_y.numel()),
-        "val_targets": int(val_y.numel()),
-        "test_targets": int(test_y.numel()),
-        "node_feature_dim": int(x.size(1)),
-        "structural_feature_dim": int(train_sf.size(1)),
-    }
-
-    hyperparameters = {
-        key: config[key]
-        for key in (
-            "seed",
-            "train_ratio",
-            "val_ratio",
-            "test_ratio",
-            "train_context_ratio",
-            "epochs",
-            "learning_rate",
-            "weight_decay",
-            "hidden_channels",
-            "dune_layers",
-            "taylor_terms",
-            "dune_dropout",
-            "max_hash_hops",
-            "minhash_num_perm",
-            "hll_p",
-            "feature_dropout",
-            "label_dropout",
-            "use_feature",
-            "feature_prop",
-            "propagate_embeddings",
-            "sign_k",
-            "sign_dropout",
-            "add_normed_features",
-            "use_RA",
-            "use_dune_embedding",
-            "output_activation",
-            "optimizer",
-            "loss",
-        )
-    }
-
-    hyperparameters_path = (
-        OUTPUT_DIR / "hyperparameters.json"
-    )
-
-    with open(hyperparameters_path, "w") as file:
-        json.dump(hyperparameters, file, indent=4)
-
-    # --------------------------------------------------------
-    # Training
-    # --------------------------------------------------------
 
     best_val_rmse = float("inf")
-    best_epoch = None
+    best_epoch = 0
+    best_state = None
+    no_improve = 0
     history = []
+    train_start = time.time()
 
-    checkpoint_path = OUTPUT_DIR / "best_model.pt"
-
-    print("\nStarting training...")
-    print("-" * 65)
-
-    for epoch in range(1, EPOCHS + 1):
+    for epoch in range(1, cfg["epochs"] + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
-
-        raw_predictions = model(
-            x=x,
-            edge_index=context_edges,
-            edge_label_index=train_edges,
-            sf=train_sf,
-        ).reshape(-1)
-
-        predictions = OUTPUT_SCALE * torch.tanh(
-            raw_predictions
-        )
-
-        if predictions.shape != train_y.shape:
-            raise RuntimeError(
-                "Training prediction shape mismatch"
-            )
-
-        if not torch.isfinite(predictions).all():
-            raise RuntimeError(
-                f"Non-finite predictions at epoch {epoch}"
-            )
-
-        train_loss = F.mse_loss(predictions, train_y)
-
-        if not torch.isfinite(train_loss):
-            raise RuntimeError(
-                f"Non-finite training loss at epoch {epoch}"
-            )
-
-        train_loss.backward()
-
-        # Check gradients before updating parameters.
-        for name, parameter in model.named_parameters():
-            if parameter.grad is not None:
-                if not torch.isfinite(parameter.grad).all():
-                    raise RuntimeError(
-                        f"Non-finite gradient: {name}, "
-                        f"epoch {epoch}"
-                    )
-
+        raw = forward_model(model, x, context_edges, train_edges,
+                            sf_train, degrees, cfg)
+        pred = cfg["output_scale"] * torch.tanh(raw)
+        loss = F.mse_loss(pred, y_train)
+        if not torch.isfinite(loss):
+            raise RuntimeError(f"Non-finite loss at epoch {epoch}")
+        loss.backward()
         optimizer.step()
 
-        # Validation in evaluation mode.
-        val_metrics = evaluate(
-            model,
-            x,
-            context_edges,
-            val_edges,
-            val_sf,
-            val_y,
+        val_metrics, _ = evaluate(
+            model, x, context_edges, val_edges, sf_val, y_val, degrees, cfg
         )
-
-        val_rmse = val_metrics["RMSE"]
-
-        epoch_record = {
+        row = {
             "epoch": epoch,
-            "train_loss": float(train_loss.item()),
-            "val": val_metrics,
+            "train_MSE": float(loss.detach().cpu()),
+            **{f"val_{k}": v for k, v in val_metrics.items()
+               if isinstance(v, (int, float)) and v is not None},
         }
+        history.append(row)
 
-        history.append(epoch_record)
-
-        print(
-            f"Epoch {epoch:03d}/{EPOCHS} | "
-            f"Train MSE: {train_loss.item():.6f} | "
-            f"Val RMSE: {val_rmse:.6f} | "
-            f"Val MAE: {val_metrics['MAE']:.6f} | "
-            f"Val Accuracy: {val_metrics['Accuracy']:.6f} | "
-            f"Val PCC: {val_metrics['PCC']}"
-        )
-
-        # Save the best validation checkpoint.
-        if val_rmse < best_val_rmse:
-            best_val_rmse = val_rmse
+        improved = val_metrics["RMSE"] < best_val_rmse
+        if improved:
+            best_val_rmse = val_metrics["RMSE"]
             best_epoch = epoch
+            best_state = {
+                k: v.detach().cpu().clone()
+                for k, v in model.state_dict().items()
+            }
+            torch.save({
+                "epoch": best_epoch,
+                "model_state_dict": best_state,
+                "config": cfg_saved,
+                "validation_RMSE": best_val_rmse,
+            }, run_dir / "best_checkpoint.pt")
+            no_improve = 0
+        else:
+            no_improve += 1
 
-            torch.save(
-                {
-                    "epoch": epoch,
-                    "model_state_dict": model.state_dict(),
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "best_val_rmse": best_val_rmse,
-                    "config": config,
-                },
-                checkpoint_path,
-            )
-
-    # --------------------------------------------------------
-    # Restore best checkpoint
-    # --------------------------------------------------------
-
-    if best_epoch is None:
-        raise RuntimeError(
-            "No valid checkpoint was produced"
+        logger.info(
+            "%s | seed=%d | epoch=%d/%d | loss=%.6f | val RMSE=%.6f "
+            "MAE=%.6f MacroF1=%.6f MicroF1=%.6f BinaryF1=%.6f Acc=%.6f%s",
+            run_dir.name, seed, epoch, cfg["epochs"], row["train_MSE"],
+            val_metrics["RMSE"], val_metrics["MAE"],
+            val_metrics["Macro_F1"], val_metrics["Micro_F1"],
+            val_metrics["Binary_F1"], val_metrics["Accuracy"],
+            " *" if improved else "",
         )
 
-    print(
-        "\nRestoring best checkpoint from epoch",
-        best_epoch,
+        if args.patience > 0 and no_improve >= args.patience:
+            logger.info("Early stop: patience reached at epoch %d", epoch)
+            break
+
+    if best_state is None:
+        raise RuntimeError("No valid validation checkpoint was produced.")
+
+    model.load_state_dict(best_state)
+    final_val, val_prediction = evaluate(
+        model, x, context_edges, val_edges, sf_val, y_val, degrees, cfg
+    )
+    final_test, test_prediction = evaluate(
+        model, x, context_edges, test_edges, sf_test, y_test, degrees, cfg
     )
 
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location=device,
+    with (run_dir / "training_history.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(history[0].keys()))
+        writer.writeheader()
+        writer.writerows(history)
+
+    # Preserve predictions to make later auditing possible.
+    np.savez_compressed(
+        run_dir / "predictions.npz",
+        validation_y=y_val.detach().cpu().numpy(),
+        validation_prediction=val_prediction.numpy(),
+        test_y=y_test.detach().cpu().numpy(),
+        test_prediction=test_prediction.numpy(),
     )
 
-    model.load_state_dict(
-        checkpoint["model_state_dict"]
-    )
-
-    # --------------------------------------------------------
-    # Final evaluation
-    # --------------------------------------------------------
-
-    print("\nEvaluating best checkpoint...")
-
-    best_val_metrics = evaluate(
-        model,
-        x,
-        context_edges,
-        val_edges,
-        val_sf,
-        val_y,
-    )
-
-    # Test only after validation-based checkpoint selection.
-    test_metrics = evaluate(
-        model,
-        x,
-        context_edges,
-        test_edges,
-        test_sf,
-        test_y,
-    )
-
-    # --------------------------------------------------------
-    # Save metrics
-    # --------------------------------------------------------
-
-    results = {
-        "config": config,
+    result = {
+        "run_name": run_dir.name,
+        "parameter": cfg_saved.get("ablation_parameter", "baseline"),
+        "parameter_value": cfg_saved.get("ablation_value", "baseline"),
+        "seed": seed,
         "best_epoch": best_epoch,
-        "best_validation_rmse": best_val_rmse,
-        "best_validation_metrics": best_val_metrics,
-        "test_metrics": test_metrics,
-        "training_history": history,
+        "best_validation_RMSE": best_val_rmse,
+        "validation": final_val,
+        "test": final_test,
+        "seconds": time.time() - start_all,
     }
+    write_json(run_dir / "metrics.json", result)
+    logger.info("RUN COMPLETE | %s | best epoch=%d | val RMSE=%.6f | "
+                "test RMSE=%.6f | test Macro-F1=%.6f",
+                run_dir.name, best_epoch, final_val["RMSE"],
+                final_test["RMSE"], final_test["Macro_F1"])
+    return result
 
-    metrics_path = OUTPUT_DIR / "metrics.json"
 
-    with open(metrics_path, "w") as file:
-        json.dump(
-            results,
-            file,
-            indent=4,
-            allow_nan=False,
+def make_run_specs(args):
+    base = copy.deepcopy(BASELINE)
+    base["epochs"] = args.epochs
+    specs = [("baseline", base, "baseline", "baseline")]
+
+    if args.mode == "baseline":
+        return specs
+
+    for parameter, candidates in PARAMETER_SWEEP.items():
+        baseline_value = base[parameter]
+        for candidate in candidates:
+            if candidate == baseline_value:
+                continue
+            cfg = copy.deepcopy(base)
+            cfg[parameter] = candidate
+            run_name = f"{parameter}__{safe_name(candidate)}"
+            cfg["ablation_parameter"] = parameter
+            cfg["ablation_value"] = candidate
+            specs.append((run_name, cfg, parameter, candidate))
+    return specs
+
+
+def flatten_result(result):
+    row = {
+        "run_name": result["run_name"],
+        "parameter": result["parameter"],
+        "parameter_value": result["parameter_value"],
+        "seed": result["seed"],
+        "best_epoch": result["best_epoch"],
+        "best_validation_RMSE": result["best_validation_RMSE"],
+    }
+    for split in ("validation", "test"):
+        for metric in METRIC_NAMES:
+            row[f"{split}_{metric}"] = result[split].get(metric)
+    return row
+
+
+def write_sweep_tables(results, root):
+    rows = [flatten_result(r) for r in results]
+    if not rows:
+        return
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with (root / "all_results.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    # For each parameter, include baseline and its tested values. This table
+    # is convenient for plotting and for checking the one-factor design.
+    for parameter in PARAMETER_SWEEP:
+        subset = [r for r in rows if r["parameter"] in ("baseline", parameter)]
+        if subset:
+            with (root / f"{parameter}_comparison.csv").open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(subset)
+
+
+def make_plots(results, root):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as exc:
+        logging.getLogger("OAT").warning("Plotting unavailable: %s", exc)
+        return
+
+    for parameter in PARAMETER_SWEEP:
+        selected = [r for r in results if r["parameter"] in ("baseline", parameter)]
+        if len(selected) < 2:
+            continue
+
+        base_value = BASELINE[parameter]
+        # Group seed results by parameter value, then plot mean +/- std.
+        grouped = {}
+        for result in selected:
+            xval = base_value if result["parameter"] == "baseline" else result["parameter_value"]
+            key = (type(xval).__name__, str(xval))
+            grouped.setdefault(key, {"x": xval, "results": []})["results"].append(result)
+
+        points = sorted(grouped.values(), key=lambda item: float(item["x"]))
+        for split in ("validation", "test"):
+            for metric in METRIC_NAMES:
+                xs, means, stds = [], [], []
+                for point in points:
+                    values = [
+                        r[split].get(metric)
+                        for r in point["results"]
+                        if r[split].get(metric) is not None
+                        and np.isfinite(r[split].get(metric))
+                    ]
+                    if not values:
+                        continue
+                    xs.append(float(point["x"]))
+                    means.append(float(np.mean(values)))
+                    stds.append(float(np.std(values, ddof=1)) if len(values) > 1 else 0.0)
+                if len(xs) < 2:
+                    continue
+                fig, ax = plt.subplots(figsize=(7.2, 4.6))
+                ax.errorbar(xs, means, yerr=stds, marker="o", capsize=3)
+                ax.axvline(float(base_value), linestyle="--", linewidth=1,
+                           label="Baseline value")
+                ax.set_xlabel(parameter)
+                ax.set_ylabel(metric)
+                ax.set_title(f"{split.title()} {metric} vs {parameter}")
+                ax.grid(True, alpha=0.25)
+                ax.legend()
+                fig.tight_layout()
+                plot_dir = root / "plots" / parameter
+                plot_dir.mkdir(parents=True, exist_ok=True)
+                filename = f"{split}_{metric}"
+                fig.savefig(plot_dir / f"{filename}.png", dpi=300)
+                fig.savefig(plot_dir / f"{filename}.pdf")
+                plt.close(fig)
+
+
+def write_report(results, root, specs, seeds):
+    lines = [
+        "# DUNE + BUDDY Automatic OAT Ablation Report",
+        "",
+        "## Protocol",
+        "",
+        "- Baseline values are frozen for all one-factor-at-a-time comparisons.",
+        "- Each ablation changes exactly one parameter from the baseline.",
+        "- Checkpoints are selected using validation RMSE.",
+        "- Test metrics are computed only after restoring the best validation checkpoint.",
+        "- Binary classification uses rating > 0 as positive and rating <= 0 as negative.",
+        f"- Seeds: {seeds}",
+        f"- Configurations scheduled: {len(specs)}",
+        f"- Completed runs: {len(results)}",
+        "",
+        "## Baseline configuration",
+        "",
+        "```json",
+        json.dumps({k: v for k, v in BASELINE.items()}, indent=2),
+        "```",
+        "",
+        "## Best validation-RMSE result per parameter",
+        "",
+        "| Parameter | Value | Validation RMSE | Test RMSE | Test Macro-F1 | Test Accuracy |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+
+    params = ["baseline"] + list(PARAMETER_SWEEP.keys())
+    for parameter in params:
+        candidates = [r for r in results if r["parameter"] == parameter]
+        if not candidates:
+            continue
+        grouped = {}
+        for result in candidates:
+            key = str(result["parameter_value"])
+            grouped.setdefault(key, []).append(result)
+        summaries = []
+        for value, group in grouped.items():
+            summaries.append((
+                float(np.mean([r["validation"]["RMSE"] for r in group])),
+                value,
+                float(np.mean([r["test"]["RMSE"] for r in group])),
+                float(np.mean([r["test"]["Macro_F1"] for r in group])),
+                float(np.mean([r["test"]["Accuracy"] for r in group])),
+            ))
+        best = min(summaries, key=lambda item: item[0])
+        lines.append(
+            f"| {parameter} | {best[1]} | {best[0]:.6f} | "
+            f"{best[2]:.6f} | {best[3]:.6f} | {best[4]:.6f} |"
         )
 
-    print("\n" + "=" * 65)
-    print("FINAL RESULTS — BEST VALIDATION CHECKPOINT")
-    print("=" * 65)
+    lines += [
+        "",
+        "## Run inventory",
+        "",
+        "See `all_results.csv`, each run's `config.json`, `metrics.json`, "
+        "`training_history.csv`, checkpoint, and `run.log` for the complete record.",
+        "",
+        "## Interpretation note",
+        "",
+        "This is an OAT sensitivity study around the declared baseline. The best "
+        "value for each parameter is not a jointly optimized configuration; "
+        "interactions between parameters require a separate follow-up design. "
+        "Do not claim a causal effect beyond the tested split, seeds, and values.",
+        "",
+    ]
+    (root / "ABLATION_STUDY_REPORT.md").write_text(
+        "\n".join(lines), encoding="utf-8"
+    )
 
-    print("Best epoch:", best_epoch)
 
-    print("\nValidation:")
-    for name, value in best_val_metrics.items():
-        print(f"{name}: {value}")
+def main():
+    args = parse_args()
+    if not args.seeds or len(set(args.seeds)) != len(args.seeds):
+        raise ValueError("Provide one or more unique seeds.")
 
-    print("\nTest:")
-    for name, value in test_metrics.items():
-        print(f"{name}: {value}")
+    specs = make_run_specs(args)
+    total_runs = len(specs) * len(args.seeds)
+    if args.max_runs > 0:
+        specs = specs[:args.max_runs]
+        total_runs = len(specs) * len(args.seeds)
 
-    print("\nSaved files:")
-    print("Checkpoint:", checkpoint_path)
-    print("Hyperparameters:", hyperparameters_path)
-    print("Metrics:", metrics_path)
+    root = Path(args.output_dir) / (
+        f"{args.experiment_name}_{time.strftime('%Y%m%d_%H%M%S')}"
+    )
+    root.mkdir(parents=True, exist_ok=False)
 
-    print("\nTraining completed successfully.")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(message)s",
+        handlers=[
+            logging.FileHandler(root / "master.log", encoding="utf-8"),
+            logging.StreamHandler(),
+        ],
+        force=True,
+    )
+    logger = logging.getLogger("OAT")
+
+    write_json(root / "baseline_config.json", BASELINE)
+    write_json(root / "sweep_definition.json", {
+        "mode": args.mode,
+        "baseline": BASELINE,
+        "parameter_sweep": PARAMETER_SWEEP,
+        "seeds": args.seeds,
+        "epochs": args.epochs,
+        "scheduled_configurations": len(specs),
+        "scheduled_trainings": total_runs,
+        "selection": "minimum validation RMSE",
+    })
+
+    logger.info("Automatic OAT study starting.")
+    logger.info("Mode=%s | configs=%d | seeds=%s | total trainings=%d",
+                args.mode, len(specs), args.seeds, total_runs)
+    logger.info("Output: %s", root.resolve())
+    logger.info("Estimated training workload: %d runs x up to %d epochs.",
+                total_runs, args.epochs)
+
+    results = []
+    failures = []
+    for index, (run_name, cfg, parameter, value) in enumerate(specs, start=1):
+        for seed in args.seeds:
+            run_dir = root / parameter / run_name / f"seed_{seed}"
+            run_dir.parent.mkdir(parents=True, exist_ok=True)
+            logger.info("STUDY PROGRESS: configuration %d/%d, seed=%d",
+                        index, len(specs), seed)
+            try:
+                cfg_run = copy.deepcopy(cfg)
+                cfg_run["ablation_parameter"] = parameter
+                cfg_run["ablation_value"] = value
+                result = run_single(args, cfg_run, seed, run_dir, logger)
+                results.append(result)
+                write_sweep_tables(results, root)
+            except Exception as exc:
+                logger.exception("FAILED: %s seed=%d: %s", run_name, seed, exc)
+                failures.append({
+                    "run_name": run_name,
+                    "parameter": parameter,
+                    "value": value,
+                    "seed": seed,
+                    "error": repr(exc),
+                })
+                write_json(root / "failures.json", failures)
+                # Continue with other configurations so one incompatible
+                # candidate does not erase the rest of the study.
+                continue
+
+    write_sweep_tables(results, root)
+    make_plots(results, root)
+    write_report(results, root, specs, args.seeds)
+    write_json(root / "failures.json", failures)
+
+    logger.info("Study finished: %d successful runs, %d failures.",
+                len(results), len(failures))
+    logger.info("Study outputs: %s", root.resolve())
+    if failures:
+        logger.warning("Inspect failures.json and master.log for failed configurations.")
 
 
 if __name__ == "__main__":

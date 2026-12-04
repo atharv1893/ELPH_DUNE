@@ -187,12 +187,16 @@ def load_bitcoin_alpha_csv(
     num_edges = edge_index_all.size(1)
     num_nodes = len(nodes)
 
-    # Stage 1: pair-aware train/validation/test split.
+        # Stage 1: pair-aware train/validation/test split.
     train_ids, val_ids, test_ids = _grouped_split_indices(
         edge_index_all,
         [train_ratio, val_ratio, test_ratio],
         seed,
     )
+
+    train_ids = torch.as_tensor(train_ids, dtype=torch.long)
+    val_ids = torch.as_tensor(val_ids, dtype=torch.long)
+    test_ids = torch.as_tensor(test_ids, dtype=torch.long)
 
     train_partition_edges = edge_index_all[:, train_ids]
     train_partition_y = ratings[train_ids]
@@ -202,6 +206,13 @@ def load_bitcoin_alpha_csv(
         train_partition_edges,
         [train_context_ratio, 1.0 - train_context_ratio],
         seed + 1,
+    )
+
+    context_local_ids = torch.as_tensor(
+        context_local_ids, dtype=torch.long
+    )
+    target_local_ids = torch.as_tensor(
+        target_local_ids, dtype=torch.long
     )
 
     context_edges = train_partition_edges[:, context_local_ids]
